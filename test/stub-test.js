@@ -4,7 +4,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { startServer, check, sleep, alive, failed } = require('./driver.js');
+const { noisePicture, startServer, check, sleep, alive, failed } = require('./driver.js');
 
 const SERVER = process.argv[2] || path.join(__dirname, '..', 'server', 'index.js');
 const FAKE = path.join(__dirname, 'fake', 'agy');
@@ -99,7 +99,7 @@ async function nextFakePid(previous) {
   );
 
   const agent = fs.readFileSync(path.join(WORK, '.agents', 'agents', 'gemini-bridge.md'), 'utf8');
-  check('the agent of a read-only bridge has no tool that changes anything', agent.includes('tools: [read_file, search_web]\n') && agent.includes('inheritMcp: false'), agent);
+  check('the agent of a read-only bridge has no tool that changes anything', agent.includes('tools: [read_file, search_web, generate_image, finish]\n') && agent.includes('inheritMcp: false'), agent);
 
   check('the scratch folder is a repository of its own, so hooks above it stay out', fs.readFileSync(path.join(WORK, '.git', 'HEAD'), 'utf8').startsWith('ref: '));
 
@@ -119,7 +119,7 @@ async function nextFakePid(previous) {
   check('cwd is granted for reading, by its real path', same(set.permissions.allow, [`read_file(${PROJECT})`]), r.text);
   check('nor is one around it', !settingsIn((await s.call('gemini', { prompt: 'x', cwd: path.parse(TMP).root, wait_seconds: 2 })).text).permissions.deny.some((rule) => rule.startsWith('read_file(/private') || rule === 'read_file(/tmp)'));
   check('a cwd inside the temp folder is not shut out', !set.permissions.deny.includes(`read_file(${fs.realpathSync(os.tmpdir())})`), r.text);
-  check('cwd is named to the model, and agy does not start in it', r.text.includes(`You can read files under ${PROJECT} `) && r.text.includes(`| cwd: ${fs.realpathSync(WORK)} |`), r.text);
+  check('cwd is named to the model, and agy does not start in it', r.text.includes(`You can read files under ${PROJECT}, search the web and create images.`) && r.text.includes(`| cwd: ${fs.realpathSync(WORK)} |`), r.text);
   check('unsubstituted placeholder counts as not set', !argsIn(r.text).includes('--model') && !argsIn(r.text).includes('--effort'), r.text);
   check('model label names the Antigravity default', r.text.includes('| model Gemini Helium (High) (Antigravity default) | effort default |'), r.text);
   writeSettings({ toolPermission: 'strict' });
@@ -167,6 +167,116 @@ async function nextFakePid(previous) {
     check('a folder that cannot be listed is an error, not an empty folder', r.isError && /Cannot list the files in .*many/.test(r.text), r.text);
     fs.chmodSync(many, 0o755);
   }
+
+  // 4c. Pictures and answer formats
+  const picture = path.join(TMP, 'a picture.png');
+  fs.writeFileSync(picture, noisePicture(1));
+  const size = fs.statSync(picture).size;
+  fs.writeFileSync(path.join(TMP, 'huge.png'), Buffer.concat([noisePicture(1), Buffer.alloc(20 * 1024 * 1024)]));
+  const copies = () => fs.readdirSync(path.join(WORK, 'images')).join();
+  fs.writeFileSync(path.join(TMP, 'secret.png'), 'TOKEN=1');
+  r = await s.call('gemini', { prompt: 'x', images: [picture, picture] });
+  const rules = settingsIn(r.text).permissions.allow;
+  check('pictures are lent as copies that the run may read', r.text.includes(`| opened: ${size},${size} |`) && rules.length === 2 && rules.every((rule) => rule.startsWith(`read_file(${fs.realpathSync(WORK)}/images/`)), r.text);
+  check('the copies are gone afterwards', copies() === '');
+  await s.call('gemini', { prompt: 'crash', images: [picture] });
+  check('also when agy crashes', copies() === '', copies());
+  fs.symlinkSync(path.join(WORK, 'gone'), path.join(WORK, 'images', 'broken-link'));
+  fs.mkdirSync(path.join(WORK, 'images', 'folder'));
+  fs.utimesSync(path.join(WORK, 'images', 'folder'), 1, 1);
+  r = await s.call('gemini', { prompt: 'x' });
+  check('odd leftovers in that folder do not stop a run', !r.isError, r.text);
+  for (const old of ['holiday.jpg', '0123456789ab.png']) {
+    fs.writeFileSync(path.join(WORK, 'images', old), 'x');
+    fs.utimesSync(path.join(WORK, 'images', old), 1, 1);
+  }
+  await s.call('gemini', { prompt: 'x' });
+  check('the clean-up takes old copies and leaves files of the user alone', fs.existsSync(path.join(WORK, 'images', 'holiday.jpg')) && !fs.existsSync(path.join(WORK, 'images', '0123456789ab.png')), copies());
+  fs.rmSync(path.join(WORK, 'images', 'holiday.jpg'));
+  for (const odd of ['broken-link', 'folder']) fs.rmSync(path.join(WORK, 'images', odd), { recursive: true, force: true });
+  for (const [what, images, why] of [
+    ['a file that only has the name of a picture', [path.join(TMP, 'secret.png')], /not a PNG/],
+    ['a missing picture', [path.join(TMP, 'none.png')], /No such file/],
+    ['a relative picture path', ['a.png'], /absolute/],
+    ['a picture that is not in a list', picture, /must be a list/],
+    ['a picture over 20 MB', [path.join(TMP, 'huge.png')], /larger than 20 MB/],
+    ['more than 10 pictures', Array(11).fill(picture), /up to 10/],
+  ]) {
+    r = await s.call('gemini', { prompt: 'x', images });
+    check(`refused: ${what}`, r.isError && why.test(r.text), r.text);
+  }
+  r = await s.call('gemini', { prompt: 'x', output_schema: { type: 'object' } });
+  check('output_schema is passed on, and its JSON is the answer', r.text.startsWith('{\n  "schema": {\n    "type": "object"\n  }\n}\n\n[gemini-bridge'), r.text);
+  r = await s.call('gemini', { prompt: 'ignore the format', output_schema: { type: 'object' } });
+  check('an answer in another format is a failure', r.isError && r.text.includes('did not answer in the format') && r.text.includes('Output so far:\necho'), r.text);
+  r = await s.call('gemini', { prompt: 'x', output_schema: [1] });
+  check('output_schema must be an object', r.isError && /output_schema/.test(r.text), r.text);
+  r = await s.call('gemini', { prompt: 'x', output_schema: { description: '\u65e5'.repeat(40000) } });
+  check('output_schema has a limit, in bytes', r.isError && /100 KB/.test(r.text), r.text);
+  r = await s.call('gemini', { prompt: 'stopped', output_schema: { type: 'object' } });
+  check('a refusal is named as the reason, and not the format', r.isError && r.text.includes('tried something this bridge does not allow') && !r.text.includes('in the format'), r.text);
+  const gallery = path.join(TMP, '.gemini/antigravity-cli/brain', SESSION);
+  fs.mkdirSync(gallery, { recursive: true });
+  fs.writeFileSync(path.join(gallery, 'yesterday.png'), noisePicture(1));
+  fs.utimesSync(path.join(gallery, 'yesterday.png'), Date.now() / 1000 - 86400, Date.now() / 1000 - 86400);
+  r = await s.call('gemini', { prompt: 'sleep:3' });
+  const early = jobIdIn(r.text);
+  r = await s.call('gemini_result', { job_id: early });
+  check('a run that drew nothing has no pictures', !r.isError && r.pictures.length === 0 && !r.text.includes('Created image'), r.text);
+  r = await s.call('gemini', { prompt: 'draw' });
+  check(
+    'a created picture comes back as a path and as an image',
+    r.text.includes(`[Created image: ${path.join(TMP, '.gemini/antigravity-cli/brain', SESSION, 'square-1.png')}]`) && r.pictures.length === 1 && r.pictures[0].mimeType === 'image/png' && !r.text.includes('notes.png'),
+    r.text
+  );
+  r = await s.call('gemini', { prompt: 'x', session_id: SESSION });
+  check('a follow-up does not repeat an earlier picture', !r.text.includes('Created image') && r.pictures.length === 0, r.text);
+  r = await s.call('gemini_result', { job_id: early });
+  check('an older run does not claim a later picture', !r.text.includes('Created image') && r.pictures.length === 0, r.text);
+  fs.symlinkSync(path.join(gallery, 'gone.png'), path.join(gallery, 'broken-link.png'));
+  fs.symlinkSync(picture, path.join(gallery, 'link-elsewhere.png'));
+  r = await s.call('gemini', { prompt: 'draw' });
+  check('a broken link does not hide a picture, and links are not followed', r.pictures.length === 1 && r.text.includes('square-1.png]') && !r.text.includes('link'), r.text);
+  const mac = fs.existsSync('/usr/bin/sips');
+  r = await s.call('gemini', { prompt: 'draw:370' }); // about 410 KB, and sips would make it larger
+  check('a picture of medium size comes back', r.pictures.length === 1 && r.text.includes('square-1.png]'), `${r.pictures.length} ${r.text}`);
+  r = await s.call('gemini', { prompt: 'draw:1100' }); // about 0.9 MB
+  const large = jobIdIn(r.text);
+  if (large) r = await s.call('gemini_result', { job_id: large });
+  check(mac ? 'a large one comes back smaller' : 'without sips, a large one comes back as a path', r.text.includes('square-1.png]') && r.pictures.length === (mac ? 1 : 0) && r.pictures.every((one) => one.mimeType === 'image/jpeg'), `${r.pictures.length} ${r.text}`);
+  check('no smaller copy is left behind', copies() === '', copies());
+  r = await s.call('gemini', { prompt: 'draw:370x4' });
+  check('several together stay under 1 MB, and every path is listed', r.pictures.length === 1 && r.bytes < 1000000 && r.text.split('Created image').length === 5, `${r.pictures.length} ${r.bytes} ${r.text}`);
+
+  // 4d. agy's own agent
+  r = await s.call('gemini', { prompt: '/plan a move', all_tools: true, cwd: PROJECT });
+  args = argsIn(r.text);
+  check("all_tools uses agy's own agent, with its commands", !args.includes('--agent') && !args.includes('--disable-slash-commands'), r.text);
+  check('a command stays the first word', r.text.startsWith('echo: /plan [Nobody is here') && /\]\n\n\[Files in that folder[^\]]*\]\n\na move \|/.test(r.text), r.text);
+  check('all_tools alone opens nothing else', closed.every((rule) => settingsIn(r.text).permissions.deny.includes(rule)), r.text);
+  r = await s.call('gemini', { prompt: 'x', session_id: SESSION });
+  check('a follow-up stays on that agent', !argsIn(r.text).includes('--agent'), r.text);
+  r = await s.call('gemini', { prompt: '/Users/me is my home', all_tools: true });
+  check('a path is not taken for a command', r.text.startsWith('echo: [Nobody'), r.text);
+  r = await s.call('gemini', { prompt: '/tmp is full, why?', all_tools: true });
+  check('nor is a path of one part', r.text.startsWith('echo: [Nobody') && r.text.includes(']\n\n/tmp is full'), r.text);
+  r = await s.call('gemini', { prompt: '/plan\n/grill-me /tmp is full', all_tools: true });
+  check('several commands stay in front', r.text.startsWith('echo: /plan /grill-me [Nobody') && r.text.includes(']\n\n/tmp is full |'), r.text);
+  r = await s.call('gemini', { prompt: '/plan a move' });
+  check('without all_tools a command is plain text', r.text.startsWith('echo: [Nobody') && argsIn(r.text).includes('--disable-slash-commands'), r.text);
+  r = await s.call('gemini', { prompt: 'x', all_tools: true, session_id: 'readonly-2222' });
+  check('a conversation on the small agent cannot get the other tools later', r.isError && r.text.includes('started without all_tools'), r.text);
+  await sleep(500); // until the refused run is gone
+  r = await s.call('gemini', { prompt: 'x', session_id: 'readonly-2222' });
+  check('and still takes a plain follow-up after that', !r.isError && argsIn(r.text).includes('--agent'), r.text);
+  check('allow_actions is hidden while it is off', !('allow_actions' in tool.inputSchema.properties));
+  r = await s.call('gemini', { prompt: 'x', allow_actions: true });
+  check('allow_actions is refused while it is off', r.isError && /turned off/.test(r.text), r.text);
+  r = await s.call('gemini', { prompt: 'reach' });
+  check('a refused browser or MCP tool comes with the setting that allows it', r.text.includes('call_mcp_tool. To allow it, the user can turn on'), r.text);
+
+  r = await s.call('gemini', { prompt: 'curl' });
+  check('a refused command does not', r.text.includes('run_command(curl -s localhost)') && !r.text.includes('To allow it'), r.text);
 
   // 5. Refusals
   r = await s.call('gemini', { prompt: 'denied' });
@@ -318,6 +428,41 @@ async function nextFakePid(previous) {
   await s.init();
   r = await s.call('gemini', { prompt: 'x' });
   check('by default agy starts in a private folder outside the temp folder', r.text.includes(`| cwd: ${path.join(TMP, '.gemini-bridge')} |`), r.text);
+  s.close();
+  await s.exit;
+
+  // 14b. Actions on
+  s = startServer(SERVER, { ...baseEnv, GEMINI_BRIDGE_ALLOW_ACTIONS: 'true', GEMINI_BRIDGE_ALLOW_WRITE: 'true', GEMINI_BRIDGE_LOAD_ALL_TOOLS: 'true' });
+  await s.init();
+  const tool3 = (await s.rpc('tools/list')).result.tools[0];
+  check('allow_actions is offered when it is on', 'allow_actions' in tool3.inputSchema.properties && tool3.annotations.readOnlyHint === false && tool3.annotations.destructiveHint === true);
+  r = await s.call('gemini', { prompt: 'x', all_tools: false });
+  check('all_tools false wins over the setting', argsIn(r.text).includes('--agent'), r.text);
+  r = await s.call('gemini', { prompt: 'x' });
+  check('the setting gives every new conversation all tools, and no more', !argsIn(r.text).includes('--agent') && closed.every((rule) => settingsIn(r.text).permissions.deny.includes(rule)), r.text);
+  writeSettings({ permissions: { deny: ['mcp(bank/*)'] } });
+  r = await s.call('gemini', { prompt: '/browser look', allow_actions: true });
+  set = settingsIn(r.text);
+  const outside = ['mcp(*)', 'read_url(*)', 'execute_url(*)'];
+  check('allow_actions opens MCP servers, addresses and the browser', same(set.permissions.allow, outside) && !outside.some((rule) => set.permissions.deny.includes(rule)) && !argsIn(r.text).includes('--agent'), r.text);
+  check('but not files or commands, and not what the user denies', ['write_file(*)', 'command(*)', 'mcp(bank/*)'].every((rule) => set.permissions.deny.includes(rule)), r.text);
+  r = await s.call('gemini', { prompt: 'x', session_id: SESSION });
+  check('allow_actions does not carry over to a follow-up', closed.every((rule) => settingsIn(r.text).permissions.deny.includes(rule)), r.text);
+  s.close();
+  await s.exit;
+
+  // 14c. The same without all tools in every conversation, and together with write access
+  s = startServer(SERVER, { ...baseEnv, GEMINI_BRIDGE_ALLOW_ACTIONS: 'true', GEMINI_BRIDGE_ALLOW_WRITE: 'true' });
+  await s.init();
+  r = await s.call('gemini', { prompt: 'x', allow_actions: true, images: [picture] });
+  check('allow_actions brings all tools', !argsIn(r.text).includes('--agent'), r.text);
+  r = await s.call('gemini', { prompt: 'x', allow_actions: true, sandbox: 'workspace-write', cwd: PROJECT });
+  set = settingsIn(r.text);
+  check(
+    'with write access it opens the folder and the outside, and nothing else',
+    same(set.permissions.allow, [`write_file(${PROJECT})`, ...outside]) && same(set.permissions.deny, ['mcp(bank/*)', `write_file(${fs.realpathSync(WORK)})`]) && argsIn(r.text).includes('--sandbox') && set.enableTerminalSandbox === true,
+    r.text
+  );
   s.close();
   await s.exit;
 

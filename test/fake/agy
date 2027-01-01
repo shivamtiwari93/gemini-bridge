@@ -8,9 +8,15 @@
 //   signout  is not signed in       linger   never exits after its result
 //   orphan   exits, but leaves a helper holding its output open
 //   (a conversation whose id starts with "readonly" stays on the agent without write access)
+//   draw     leaves a picture in the folder of the conversation; draw:SxN leaves N of S by S dots
+//   reach    is refused a browser tool, then answers anyway
+//   curl     is refused a command with that word in it, then answers anyway
 //   partial  a cut-off answer       crash    exits with no result   anything else is echoed
 const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { noisePicture } = require('../driver.js');
 
 const argv = process.argv.slice(2);
 const has = (flag) => argv.includes(flag);
@@ -25,14 +31,14 @@ if (argv[0] === 'models') {
   process.exit(0);
 }
 
-const KNOWN = ['--input-format', '--output-format', '--disable-slash-commands', '--mode', '--settings', '--sandbox', '--model', '--effort', '--conversation', '--agent'];
+const KNOWN = ['--input-format', '--output-format', '--disable-slash-commands', '--mode', '--settings', '--sandbox', '--model', '--effort', '--conversation', '--agent', '--json-schema'];
 const unknown = argv.find((arg) => arg.startsWith('--') && !KNOWN.includes(arg));
 if (unknown || after('--input-format') !== 'stream-json' || after('--output-format') !== 'stream-json') {
   process.stderr.write(`flags provided but not defined: ${unknown}\n`);
   process.exit(2);
 }
 
-if (!fs.existsSync(`.agents/agents/${after('--agent')}.md`)) {
+if (has('--agent') && !fs.existsSync(`.agents/agents/${after('--agent')}.md`)) {
   process.stderr.write(`agent not found: ${after('--agent')}\n`);
   process.exit(1);
 }
@@ -62,7 +68,7 @@ process.stdin.on('end', async () => {
     process.stderr.write('Error: authentication required. Run agy login and retry.\n');
     process.exit(1);
   }
-  emit({ event: 'init', conversation_id: id, init: { cwd: process.cwd(), tools: ['read_file', 'search_web'], permission_mode: 'request-review', agent: resumed.startsWith('readonly') ? 'gemini-bridge' : after('--agent'), ...(has('--model') ? { model: after('--model') } : {}) } });
+  emit({ event: 'init', conversation_id: id, init: { cwd: process.cwd(), tools: ['read_file', 'search_web'], permission_mode: 'request-review', agent: resumed.startsWith('readonly') ? 'gemini-bridge' : after('--agent') || undefined, ...(has('--model') ? { model: after('--model') } : {}) } });
   step(0, { state: 'DONE', step_type: 'user_input' });
   if (prompt.includes('crash')) {
     process.stderr.write('panic: something broke\n');
@@ -93,14 +99,29 @@ process.stdin.on('end', async () => {
   if (prompt.includes('denied')) {
     step(1, { state: 'ERROR', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'ls' }, error: { type: 'TOOL_ERROR', message: 'Permission denied for unsandboxed(ls). Matches user-configured deny rule.' } } });
   }
+  if (prompt.includes('curl')) {
+    step(1, { state: 'ERROR', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'curl -s localhost' }, error: { type: 'TOOL_ERROR', message: 'Matches user-configured deny rule.' } } });
+  }
+  if (prompt.includes('reach')) {
+    step(1, { state: 'ERROR', step_type: 'tool', tool_name: 'call_mcp_tool', tool_info: { name: 'call_mcp_tool', parameters: {}, error: { type: 'TOOL_ERROR', message: 'Matches user-configured deny rule.' } } });
+  }
+  if (prompt.includes('draw')) {
+    const dir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', id);
+    fs.mkdirSync(dir, { recursive: true });
+    const [, side, count] = /draw:(\d+)x?(\d*)/.exec(prompt) || [];
+    for (let i = 1; i <= Number(count || 1); i += 1) fs.writeFileSync(path.join(dir, `square-${i}.png`), noisePicture(Number(side || 1)));
+    fs.writeFileSync(path.join(dir, 'notes.png'), 'not a picture');
+  }
+  const lent = (/Open them with read_file before you answer:\n([^\]]*)\]/.exec(prompt) || [])[1];
+  const opened = lent ? ` | opened: ${lent.split('\n').map((file) => fs.readFileSync(file).length)}` : '';
   const sleep = /sleep:(\d+)/.exec(prompt);
   if (sleep) {
     step(1, { state: 'ACTIVE', step_type: 'tool', tool_name: 'search_web', tool_info: { name: 'search_web', parameters: {} } });
     await new Promise((resolve) => setTimeout(resolve, Number(sleep[1]) * 1000));
   }
-  const text = `echo: ${prompt} | lines: ${lines.length} | cwd: ${process.cwd()} | args: ${JSON.stringify(argv)}`;
+  const text = `echo: ${prompt} | lines: ${lines.length}${opened} | cwd: ${process.cwd()} | args: ${JSON.stringify(argv)}`;
   step(2, { state: 'ACTIVE', step_type: 'agent_response', text_delta: text.slice(0, 10) });
   step(2, { state: 'DONE', step_type: 'agent_response', text_delta: text.slice(10), usage: resumed ? second : first });
-  result({ response: `${text}\n` });
+  result({ response: `${text}\n`, ...(has('--json-schema') && !prompt.includes('ignore the format') ? { structured_output: { schema: JSON.parse(after('--json-schema')) } } : {}) });
   if (prompt.includes('linger')) setInterval(() => {}, 1000);
 });

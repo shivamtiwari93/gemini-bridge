@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "gemini-bridge",
   "display_name": "Gemini Bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Ask Google Gemini models from Claude through the Antigravity CLI installed on this computer.",
   "long_description": "A small local MCP server that wraps the Antigravity CLI (agy). Claude can ask a Gemini model a question, pick the model and reasoning effort, and continue the same Gemini conversation. Long runs come back as a job to poll, so high-effort runs are not cut off by the app's tool time limit. It needs the Antigravity CLI installed and signed in on this computer.",
   "author": {
@@ -22,7 +22,9 @@
         "AGY_BIN": "${user_config.agy_path}",
         "GEMINI_BRIDGE_MODEL": "${user_config.default_model}",
         "GEMINI_BRIDGE_EFFORT": "${user_config.default_effort}",
-        "GEMINI_BRIDGE_ALLOW_WRITE": "${user_config.allow_write}"
+        "GEMINI_BRIDGE_ALLOW_WRITE": "${user_config.allow_write}",
+        "GEMINI_BRIDGE_LOAD_ALL_TOOLS": "${user_config.load_all_tools}",
+        "GEMINI_BRIDGE_ALLOW_ACTIONS": "${user_config.allow_actions}"
       }
     }
   },
@@ -70,6 +72,20 @@
       "type": "boolean",
       "title": "Allow Gemini to edit files",
       "description": "Off: Gemini can read files in the folder a request names, but not change them. On: a request may let Gemini edit files in that folder and run sandboxed commands.",
+      "required": false,
+      "default": false
+    },
+    "allow_actions": {
+      "type": "boolean",
+      "title": "Let Gemini use your browser and MCP servers",
+      "description": "Off: Gemini can search the web, but not use Google Chrome, the MCP servers set up in Antigravity, or open a web address. On: a request may let it, and nobody checks each step.",
+      "required": false,
+      "default": false
+    },
+    "load_all_tools": {
+      "type": "boolean",
+      "title": "Use Antigravity's full set of tools in every conversation",
+      "description": "Off: a conversation starts with a few tools, which saves about 9,000 tokens, and a request can still ask for the full set. On: every new conversation has it.",
       "required": false,
       "default": false
     }

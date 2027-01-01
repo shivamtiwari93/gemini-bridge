@@ -7,11 +7,11 @@ This page is for people changing the code. To install and use Gemini Bridge, fol
 | Path | What it is |
 | --- | --- |
 | `server/index.js` | The whole server. No dependencies. |
-| `.claude-plugin/plugin.json` | The Claude Code plugin: how to start the server, and its four options. |
+| `.claude-plugin/plugin.json` | The Claude Code plugin: how to start the server, and its six options. |
 | `.claude-plugin/marketplace.json` | Lists the plugin, so `claude plugin install` can find it in this repository. |
-| `manifest.json` | The Claude desktop extension: the same server and the same four options. |
+| `manifest.json` | The Claude desktop extension: the same server and the same six options. |
 | `test/` | Checks that run against a stand-in Antigravity CLI. |
-| `.github/workflows/` | Runs the tests on every push, and builds a release from a version tag. |
+| `.github/workflows/` | Runs the tests on every push to `main` and on pull requests, and builds a release from a version tag. |
 
 ## Run the tests
 
@@ -51,14 +51,14 @@ If you run the packaging tool by hand in a folder with no `manifest.json`, it st
 
 1. Set the same version in `package.json`, `manifest.json` and `.claude-plugin/plugin.json`. The tests fail if they differ. The server reads its version from `package.json`.
 2. Commit and push to `main`, and wait for the tests to pass.
-3. Tag the commit and push the tag:
+3. Tag the commit and push the tag, with your version number in place of `X.Y.Z`:
 
 ```bash
-git tag v0.2.0
+git tag vX.Y.Z
 ```
 
 ```bash
-git push origin v0.2.0
+git push origin vX.Y.Z
 ```
 
 The Release workflow then runs the tests, builds `gemini-bridge.mcpb` and publishes a GitHub release with the bundle attached. It stops if the tag does not match the version in `package.json`.

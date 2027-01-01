@@ -50,6 +50,10 @@ const KEEP_FINISHED_MS = 60 * 60 * 1000;
 const MAX_PROMPT_BYTES = 150000;
 const MAX_LISTED_FILES = 400;
 const MAX_LIST_BYTES = 30000;
+const MAX_PICTURES = 4;
+const MAX_PICTURE_BYTES = 20 * 1024 * 1024;
+const MAX_PREVIEW_BYTES = 600000;
+const MAX_RESULT_BYTES = 980000; // some clients refuse a tool result over 1 MB
 
 // ── Settings (environment variables; the desktop extension fills them in) ────
 
@@ -68,7 +72,10 @@ function numberSetting(name, fallback, min, max) {
 const HOME = os.homedir();
 const DEFAULT_MODEL = setting('GEMINI_BRIDGE_MODEL');
 const DEFAULT_EFFORT = setting('GEMINI_BRIDGE_EFFORT');
-const ALLOW_WRITE = /^(1|true|yes|on)$/i.test(setting('GEMINI_BRIDGE_ALLOW_WRITE'));
+const flagSetting = (name) => /^(1|true|yes|on)$/i.test(setting(name));
+const ALLOW_WRITE = flagSetting('GEMINI_BRIDGE_ALLOW_WRITE');
+const ALLOW_ACTIONS = flagSetting('GEMINI_BRIDGE_ALLOW_ACTIONS');
+const LOAD_ALL_TOOLS = flagSetting('GEMINI_BRIDGE_LOAD_ALL_TOOLS');
 const MAX_WAIT_S = numberSetting('GEMINI_BRIDGE_MAX_WAIT', 45, 1, 3600);
 const JOB_TIMEOUT_S = numberSetting('GEMINI_BRIDGE_JOB_TIMEOUT', 3600, 10, 86400);
 const WORKDIR = setting('GEMINI_BRIDGE_WORKDIR').replace(/^~(?=\/)/, HOME) || path.join(HOME, '.gemini-bridge');
@@ -96,7 +103,7 @@ function findAgy() {
   const explicit = setting('AGY_BIN');
   if (explicit) {
     if (isExecutable(explicit)) return explicit;
-    throw new Error(`AGY_BIN points to "${explicit}", which is not an executable file.`);
+    throw new Error(`The Antigravity CLI path (AGY_BIN) is "${explicit}", which is not an executable file. Use the full path that \`which agy\` prints.`);
   }
   const dirs = [...(process.env.PATH || '').split(path.delimiter), ...EXTRA_BIN_DIRS];
   for (const dir of dirs) {
@@ -104,7 +111,7 @@ function findAgy() {
   }
   throw new Error(
     'The Antigravity CLI (`agy`) was not found. Install it from https://antigravity.google/docs/cli/getting-started, ' +
-      'sign in with `agy login`, or set AGY_BIN to its full path.'
+      'sign in with `agy login`, or put its full path in the setting "Antigravity CLI path" (AGY_BIN).'
   );
 }
 
@@ -141,13 +148,15 @@ function markAsRepository(scratch) {
   fs.writeFileSync(path.join(git, 'HEAD'), 'ref: refs/heads/main\n');
 }
 
-// agy's own agent brings about 60 tools and their instructions to every conversation. This one has
-// the few that a run may use, which takes a new conversation from about 11,600 input tokens to
-// about 2,800. It is a workspace agent of the folder above, so the user's own setup stays as it is.
+// agy's own agent brings its full set of tools and instructions to every conversation. This one has
+// the few that most runs need, which takes a new conversation from about 11,600 input tokens to
+// about 3,000. A request can ask for agy's own agent instead (all_tools).
+// It is a workspace agent of the folder above, so the user's own setup stays as it is.
 // With write access on, the user's own hooks and rules are kept, since they may guard edits.
 const AGENT = ALLOW_WRITE ? 'gemini-bridge-write' : 'gemini-bridge';
 function writeAgent(scratch) {
-  const tools = ['read_file', 'search_web', ...(ALLOW_WRITE ? ['edit_file', 'write_file', 'run_command', 'command_status'] : [])];
+  // agy hands over an answer in a set format (--json-schema) through `finish`.
+  const tools = ['read_file', 'search_web', 'generate_image', 'finish', ...(ALLOW_WRITE ? ['edit_file', 'write_file', 'run_command', 'command_status'] : [])];
   const text = [
     '---',
     `name: ${AGENT}`,
@@ -204,24 +213,29 @@ function closedTempFolders(cwd) {
 // place of the ones in settings.json, so the user's own "deny" and "ask" rules are repeated.
 // A denied tool is refused and the run goes on. A tool that no rule names would need a
 // person's approval, which ends the run: hence a rule for everything known in advance.
-function runSettings({ sandbox, cwd }, scratch) {
+function runSettings({ sandbox, cwd, actions }, scratch, pictures = []) {
   const own = readAgySettings();
   const rules = (name) => {
     const list = own.permissions && own.permissions[name];
     return Array.isArray(list) ? list.filter((rule) => typeof rule === 'string') : [];
   };
   const write = sandbox === 'workspace-write';
+  // Tools that reach past files and commands: MCP servers, web addresses and the browser. Allowing
+  // web addresses also gives sandboxed commands the network.
+  const outside = ['mcp(*)', 'read_url(*)', 'execute_url(*)'];
   const settings = {
     allowNonWorkspaceAccess: false,
     permissions: {
-      allow: cwd ? [`${write ? 'write_file' : 'read_file'}(${cwd})`] : [],
+      allow: [
+        ...(cwd ? [`${write ? 'write_file' : 'read_file'}(${cwd})`] : []),
+        ...pictures.map((file) => `read_file(${file})`),
+        ...(actions ? outside : []),
+      ],
       ask: rules('ask'),
       deny: [
         ...rules('deny'),
         ...(write ? [`write_file(${scratch})`] : ['write_file(*)', 'command(*)', ...closedTempFolders(cwd).map((dir) => `read_file(${dir})`)]),
-        'mcp(*)',
-        'read_url(*)',
-        'execute_url(*)',
+        ...(actions ? [] : outside),
       ],
     },
   };
@@ -232,17 +246,170 @@ function runSettings({ sandbox, cwd }, scratch) {
 }
 
 // The model is told its limits, because it cannot see them and a refusal can end its turn.
-function preamble({ sandbox, cwd }) {
-  const can =
-    sandbox === 'workspace-write'
-      ? `You can read and edit files under ${cwd}, run commands in a sandbox without network access, and search the web.`
-      : cwd
-        ? `You can read files under ${cwd} and search the web. You cannot edit files or run commands.`
-        : 'You can search the web. You have no files to read, and you cannot edit files or run commands.';
+function preamble({ sandbox, cwd, allTools, actions }) {
+  const write = sandbox === 'workspace-write';
+  const can = [
+    write ? `read and edit files under ${cwd}` : cwd ? `read files under ${cwd}` : '',
+    write ? `run commands in a sandbox ${actions ? 'with' : 'without'} network access` : '',
+    'search the web',
+    'create images',
+    allTools ? 'start sub-agents' : '',
+    actions ? "use the user's MCP servers and browser for what the task asks" : '',
+  ].filter(Boolean);
+  const cannot = [cwd ? '' : 'You have no files to read.', write ? '' : 'You cannot edit files or run commands.'].filter(Boolean);
   return (
-    `[Nobody is here to approve actions. ${can}${cwd ? ' Use full paths.' : ''} ` +
+    `[Nobody is here to approve actions. You can ${can.join(', ').replace(/, ([^,]*)$/, ' and $1')}. ` +
+    [...cannot, cwd ? 'Use full paths.' : '', allTools ? 'Wait for your sub-agents before you answer.' : ''].filter(Boolean).join(' ').replace(/$/, ' ') +
     'Anything else is refused and can end your turn, so answer with what you have.]\n\n'
   );
+}
+
+// With agy's own agent, a prompt can start with its commands, such as /browser or /plan. They only
+// count in front, so what the bridge has to say goes behind them. A path is not a command.
+function message(settings, prompt, list) {
+  const next = (text) => (settings.allTools && /^\s*(\/[a-z][\w:-]*)(?=\s|$)/i.exec(text)) || [];
+  let commands = '';
+  let rest = prompt;
+  for (let [all, name] = next(rest); name && !fs.existsSync(name); [all, name] = next(rest)) {
+    commands += `${name} `;
+    rest = rest.slice(all.length);
+  }
+  return `${commands}${preamble(settings)}${list}${commands ? rest.trimStart() : prompt}`;
+}
+
+// ── Pictures ─────────────────────────────────────────────────────────────────
+
+const PICTURE_TYPES = [
+  ['image/png', '.png', /^\x89PNG/],
+  ['image/jpeg', '.jpg', /^\xff\xd8\xff/],
+  ['image/gif', '.gif', /^GIF8/],
+  ['image/webp', '.webp', /^RIFF.{4}WEBP/s],
+];
+
+// Goes by the content: a name could make any private file pass for a picture.
+function pictureType(file) {
+  const head = Buffer.alloc(12);
+  const fd = fs.openSync(file, 'r');
+  try {
+    fs.readSync(fd, head, 0, 12, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return PICTURE_TYPES.find(([, , start]) => start.test(head.toString('latin1')));
+}
+
+function resolvePictures(value) {
+  if (value === undefined || value === null || value === '') return [];
+  if (!Array.isArray(value) || value.some((file) => typeof file !== 'string')) throw new Error('`images` must be a list of file paths.');
+  if (value.length > 10) throw new Error('`images` can hold up to 10 files.');
+  return value.map((name) => {
+    const file = name.startsWith('~/') ? path.join(HOME, name.slice(2)) : name;
+    if (!path.isAbsolute(file)) throw new Error(`\`images\` needs absolute paths, not ${JSON.stringify(name)}.`);
+    let stat;
+    try {
+      stat = fs.statSync(file);
+    } catch {}
+    if (!stat || !stat.isFile()) throw new Error(`No such file on the machine running gemini-bridge: ${file}`);
+    if (stat.size > MAX_PICTURE_BYTES) throw new Error(`${file} is larger than ${MAX_PICTURE_BYTES / 1024 / 1024} MB.`);
+    if (!pictureType(file)) throw new Error(`${file} is not a PNG, JPEG, GIF or WebP image.`);
+    return fs.realpathSync.native(file);
+  });
+}
+
+// agy takes no pictures on its command line, so the model opens them. It gets copies in the
+// bridge's own folder, which needs no access to the folders they came from.
+const lentFiles = new Set();
+function takeBack(files) {
+  for (const file of files) {
+    try {
+      fs.rmSync(file, { force: true });
+      lentFiles.delete(file);
+    } catch {}
+  }
+}
+process.on('exit', () => takeBack([...lentFiles]));
+
+function lendPictures(scratch, files) {
+  const dir = path.join(scratch, 'images');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (const old of fs.readdirSync(dir)) {
+    // Another bridge may use this folder at the same time and be faster.
+    // Only names made here count: the user may have chosen a folder with pictures of their own.
+    if (!/^[0-9a-f]{12}\.(png|jpg|gif|webp)$/.test(old)) continue;
+    try {
+      const file = path.join(dir, old);
+      if (Date.now() - fs.lstatSync(file).mtimeMs > 24 * 3600 * 1000) fs.rmSync(file, { force: true });
+    } catch {}
+  }
+  return files.map((file) => {
+    const copy = path.join(dir, `${crypto.randomBytes(6).toString('hex')}${pictureType(file)[1]}`);
+    lentFiles.add(copy);
+    fs.writeFileSync(copy, fs.readFileSync(file), { mode: 0o600 });
+    return copy;
+  });
+}
+
+// What the run created. agy keeps it in the folder of the conversation, next to what earlier runs did.
+function createdPictures(job) {
+  if (!job.sessionId) return [];
+  const dir = path.join(HOME, '.gemini', 'antigravity-cli', 'brain', path.basename(job.sessionId));
+  return picturesIn(dir, job.startedAt, job.endedAt);
+}
+
+// Links are left out: they could lead to any file.
+function picturesIn(dir, from, to) {
+  let names = [];
+  try {
+    names = fs.readdirSync(dir).sort();
+  } catch {}
+  return names
+    .map((name) => path.join(dir, name))
+    .filter((file) => {
+      try {
+        const stat = fs.lstatSync(file);
+        return stat.isFile() && stat.mtimeMs >= from && stat.mtimeMs <= to && pictureType(file);
+      } catch {
+        return false;
+      }
+    });
+}
+
+// The client may run where it cannot open files of this computer, so it gets the picture itself
+// too, made smaller if it is large. `sips` comes with macOS; elsewhere a large one stays a path.
+async function preview(file) {
+  const [type] = pictureType(file);
+  if (fs.statSync(file).size <= MAX_PREVIEW_BYTES / 2) return { type: 'image', data: fs.readFileSync(file, 'base64'), mimeType: type };
+  const small = path.join(WORKDIR, 'images', `${crypto.randomBytes(6).toString('hex')}.jpg`); // a folder only this user can open
+  lentFiles.add(small);
+  try {
+    await new Promise((resolve, reject) => {
+      execFile('/usr/bin/sips', ['-s', 'format', 'jpeg', '-Z', '1024', file, '--out', small], { timeout: 10000 }, (err) => (err ? reject(err) : resolve()));
+    });
+    // sips also enlarges, so a small picture with a lot of detail can come out bigger than it was.
+    if (fs.statSync(small).size >= fs.statSync(file).size) throw new Error('not smaller');
+    return { type: 'image', data: fs.readFileSync(small, 'base64'), mimeType: 'image/jpeg' };
+  } catch {
+    return fs.statSync(file).size <= MAX_PREVIEW_BYTES ? { type: 'image', data: fs.readFileSync(file, 'base64'), mimeType: type } : null;
+  } finally {
+    takeBack([small]);
+  }
+}
+
+async function withPictures(job, result) {
+  if (job.status === 'running') return result;
+  const files = createdPictures(job);
+  if (!files.length) return result;
+  const text = `${result.text}\n${files.map((file) => `[Created image: ${file}]`).join('\n')}`;
+  const pictures = [];
+  let room = MAX_RESULT_BYTES - Buffer.byteLength(JSON.stringify(text));
+  for (const file of files.slice(0, MAX_PICTURES)) {
+    const picture = await preview(file).catch(() => null);
+    if (picture && picture.data.length <= room) {
+      pictures.push(picture);
+      room -= picture.data.length;
+    }
+  }
+  return { ...result, text, pictures };
 }
 
 // agy has no tool that lists a folder, and a read-only run may not use the shell for it.
@@ -366,17 +533,20 @@ function rememberSession(job, id) {
 }
 
 function onAgyEvent(job, event) {
+  if (job.status !== 'running') return;
   job.lastEventAt = Date.now();
   if (event.event === 'init') {
-    rememberSession(job, event.conversation_id);
     const { model, agent } = event.init || {};
     if (model) job.modelLabel = model;
-    // agy keeps a conversation on the agent it began with, and without write access that one has no tool to edit.
-    if (agent && agent !== AGENT && job.settings.sandbox === 'workspace-write') {
-      addError(job, 'This conversation was started without write access and cannot get it later. Start a new one, without session_id.');
+    // agy keeps a conversation on the agent it began with. Its own, which it leaves unnamed, has every tool.
+    const lacks =
+      agent && job.settings.allTools ? 'without all_tools' : agent && agent !== AGENT && job.settings.sandbox === 'workspace-write' ? 'without write access' : '';
+    if (!agent) job.settings.allTools = true;
+    if (lacks) {
+      addError(job, `This conversation was started ${lacks} and cannot get it later. Start a new one, without session_id.`);
       finish(job, 'failed');
       kill(job);
-    }
+    } else rememberSession(job, event.conversation_id);
   } else if (event.event === 'step_update' && event.step_update) {
     const step = event.step_update;
     if (step.usage) job.stepUsage.set(step.step_index, step.usage);
@@ -412,13 +582,18 @@ function settle(job) {
   for (const denied of !job.refused.size && Array.isArray(result.denied_actions) ? result.denied_actions : []) {
     job.refused.add(typeof denied === 'string' ? denied : denied.display_name || denied.action || 'a tool');
   }
-  const response = String(result.response || '').trim();
+  const structured = result.structured_output;
+  const response = structured === undefined || structured === null ? String(result.response || '').trim() : JSON.stringify(structured, null, 2);
   job.answer = response || job.streamed.trim();
   if (result.error) addError(job, result.error);
   // Left out when a turn ends normally; otherwise the answer is only a part of one.
   if (result.finished_reason) addError(job, `Gemini stopped early (${result.finished_reason}).`);
 
   if (job.cancelRequested) return finish(job, 'cancelled');
+  if (job.wantsFormat && response && result.status === 'SUCCESS' && (structured === undefined || structured === null)) {
+    addError(job, 'Gemini did not answer in the format of output_schema.');
+    return finish(job, 'failed');
+  }
   if (result.status === 'SUCCESS' && response && !result.finished_reason && !job.timedOut) return finish(job, 'done');
   if (result.status === 'SUCCESS' && !response) {
     addError(
@@ -431,14 +606,17 @@ function settle(job) {
   finish(job, 'failed');
 }
 
-function startRun({ prompt, sessionId, settings }) {
+function startRun({ prompt, list, sessionId, settings, schema, pictures }) {
   const bin = findAgy();
   const scratch = scratchFolder();
-  const { model, effort, effortLabel, sandbox } = settings;
+  const { model, effort, effortLabel, sandbox, allTools } = settings;
+  const lent = lendPictures(scratch, pictures);
 
   // The mode is named because the default one, "auto", reads files anywhere and runs commands.
-  const args = ['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands'];
-  args.push('--agent', AGENT, '--mode', 'accept-edits', '--settings', JSON.stringify(runSettings(settings, scratch)));
+  const args = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
+  if (!allTools) args.push('--disable-slash-commands', '--agent', AGENT);
+  args.push('--mode', 'accept-edits', '--settings', JSON.stringify(runSettings(settings, scratch, lent)));
+  if (schema) args.push('--json-schema', schema);
   if (sandbox === 'workspace-write') args.push('--sandbox');
   if (model) args.push('--model', model);
   if (effort) args.push('--effort', effort);
@@ -456,6 +634,7 @@ function startRun({ prompt, sessionId, settings }) {
     effortLabel,
     sessionId: sessionId || '',
     isFollowUp: Boolean(sessionId),
+    wantsFormat: Boolean(schema),
     result: null,
     streamed: '',
     answer: '',
@@ -470,15 +649,22 @@ function startRun({ prompt, sessionId, settings }) {
     timedOut: false,
     child: null,
   };
-  pruneJobs();
-  jobs.set(job.id, job);
 
-  const child = spawn(bin, args, { cwd: scratch, env: childEnv(bin), stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+  let child;
+  try {
+    child = spawn(bin, args, { cwd: scratch, env: childEnv(bin), stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+  } catch (err) {
+    takeBack(lent);
+    throw err;
+  }
   job.child = child;
+  pruneJobs();
+  jobs.set(job.id, job); // not before spawn, which can throw
 
   // One message and the end of input: agy answers it, then exits.
   child.stdin.on('error', () => {});
-  child.stdin.end(`${JSON.stringify({ event: 'user', message: { content: preamble(settings) + prompt } })}\n`);
+  const attached = lent.length ? `\n\n[Attached images. Open them with read_file before you answer:\n${lent.join('\n')}]` : '';
+  child.stdin.end(`${JSON.stringify({ event: 'user', message: { content: message(settings, prompt, list) + attached } })}\n`);
 
   onLines(child.stdout, (line) => {
     try {
@@ -512,6 +698,7 @@ function startRun({ prompt, sessionId, settings }) {
     clearTimeout(job.drainTimer);
     clearTimeout(job.killTimer);
     clearTimeout(job.lingerTimer);
+    takeBack(lent);
     job.exit = signal ? `signal ${signal}` : `exit code ${code}`;
     settle(job);
     if (shuttingDown && ![...jobs.values()].some(isAlive)) process.exit(0);
@@ -581,14 +768,27 @@ function hintFor(text) {
   return '';
 }
 
-function render(job) {
+// Says how a refused browser or MCP tool could be allowed. Goes by the name of the tool alone:
+// a command or a path can contain any word.
+function wayIn(job) {
+  if (job.settings.actions || ![...job.refused].some((name) => /mcp|browser|url|devtools/i.test(name.split('(')[0]))) return '';
+  return ALLOW_ACTIONS
+    ? '. Pass allow_actions: true in a new conversation to allow it.'
+    : '. To allow it, the user can turn on "Let Gemini use your browser and MCP servers" (allow_actions) in the settings of this bridge.';
+}
+
+async function render(job) {
+  return withPictures(job, describe(job));
+}
+
+function describe(job) {
   if (job.status === 'running') {
     const lines = [`Gemini is still working (${elapsed(job)} so far).`, `job_id: ${job.id}`];
     if (job.activity) lines.push(`Latest activity: ${job.activity}, ${duration(Date.now() - job.lastEventAt)} ago`);
     lines.push('Call gemini_result with this job_id to keep waiting, or gemini_cancel to stop the run.');
     return { text: lines.join('\n') };
   }
-  const refused = job.refused.size ? `Refused by this bridge's rules: ${[...job.refused].join(', ')}` : '';
+  const refused = job.refused.size ? `Refused by this bridge's rules: ${[...job.refused].join(', ')}${wayIn(job)}` : '';
   if (job.status === 'cancelled') {
     const partial = job.answer ? `\n\nOutput so far:\n${clip(job.answer)}` : '';
     return { text: `Gemini run ${job.id} was cancelled after ${elapsed(job)}.${partial}` };
@@ -627,7 +827,7 @@ function toolDefinitions() {
       type: 'string',
       description:
         'Continue an earlier Gemini conversation: the session_id shown under a previous answer. ' +
-        'The model, effort and folder carry over unless given again.',
+        'The model, effort, folder and set of tools carry over unless given again.',
     },
     cwd: {
       type: 'string',
@@ -635,6 +835,22 @@ function toolDefinitions() {
         'Absolute path of a folder, on the machine this server runs on, whose files Gemini may read. It gets a list of ' +
         `their names, up to ${MAX_LISTED_FILES}, but cannot search them, so name the files that matter in a large folder. ` +
         'A path from inside a sandbox or VM does not exist there. Default: no files.',
+    },
+    images: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Absolute paths of up to 10 PNG, JPEG, GIF or WebP files for Gemini to look at. They need not be in cwd.',
+    },
+    output_schema: {
+      type: 'object',
+      description: 'JSON Schema for the answer. Gemini then answers with JSON that fits it.',
+    },
+    all_tools: {
+      type: 'boolean',
+      description:
+        "Use Antigravity's own agent with its full set of tools instead of the small default one: sub-agents, the user's own rules and " +
+        `skills, and commands at the start of the prompt such as /plan. Default: ${LOAD_ALL_TOOLS}. It adds about 9,000 tokens, and ` +
+        'web search, reading files and creating images work without it. It cannot be added to a conversation later.',
     },
     wait_seconds: {
       type: 'number',
@@ -650,6 +866,14 @@ function toolDefinitions() {
         'and run commands in a sandbox, and change files in the system temp folder and build caches. This does not carry over to follow-ups.',
     };
   }
+  if (ALLOW_ACTIONS) {
+    geminiProperties.allow_actions = {
+      type: 'boolean',
+      description:
+        "Let this run use the user's MCP servers and Google Chrome, with nobody checking each step. Set it to " +
+        'true only when the task needs one of them. It turns all_tools on. If the request names an MCP server, name it in the prompt. Only for the Chrome of the user, start the prompt with /browser and the task. This does not carry over to follow-ups.',
+    };
+  }
 
   return [
     {
@@ -658,11 +882,16 @@ function toolDefinitions() {
       description:
         'Ask a Google Gemini model through the Antigravity CLI installed on this machine, and get its answer. ' +
         'Use it for a second opinion, a review, or to hand over a self-contained question or task. ' +
-        'Gemini does not see this conversation. It can search the web. A run can take minutes at high effort: if it is not ' +
+        'Gemini does not see this conversation. It can search the web and create images. A run can take minutes at high effort: if it is not ' +
         'done within wait_seconds, the result is a job_id, and gemini_result with that job_id keeps waiting. ' +
         'To ask a follow-up in the same Gemini conversation, pass session_id.',
       inputSchema: { type: 'object', properties: geminiProperties, required: ['prompt'], additionalProperties: false },
-      annotations: { title: 'Ask Gemini', readOnlyHint: !ALLOW_WRITE, destructiveHint: ALLOW_WRITE, openWorldHint: true },
+      annotations: {
+        title: 'Ask Gemini',
+        readOnlyHint: !ALLOW_WRITE && !ALLOW_ACTIONS,
+        destructiveHint: ALLOW_WRITE || ALLOW_ACTIONS,
+        openWorldHint: true,
+      },
     },
     {
       name: 'gemini_result',
@@ -710,6 +939,26 @@ function optionalString(value, name, pattern) {
   if (value === undefined || value === null || value === '') return '';
   if (typeof value !== 'string' || !pattern.test(value)) throw new Error(`\`${name}\` is not a valid value: ${JSON.stringify(value)}`);
   return value;
+}
+
+function optionalBoolean(value, name) {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value === 'boolean') return value;
+  if (value === 'true' || value === 'false') return value === 'true';
+  throw new Error(`\`${name}\` must be true or false.`);
+}
+
+// Some clients send an object as JSON text.
+function optionalSchema(value) {
+  if (value === undefined || value === null || value === '') return '';
+  let schema = value;
+  try {
+    if (typeof value === 'string') schema = JSON.parse(value);
+  } catch {}
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) throw new Error('`output_schema` must be a JSON Schema object.');
+  const text = JSON.stringify(schema);
+  if (Buffer.byteLength(text) > 100000) throw new Error('`output_schema` is larger than 100 KB.'); // Linux allows 128 KB for one argument
+  return text;
 }
 
 function waitSeconds(value) {
@@ -783,6 +1032,16 @@ const handlers = {
     const cwd = resolveCwd(args.cwd) || earlier.cwd || '';
     if (sandbox !== 'read-only' && !cwd) throw new Error('`cwd` is required with workspace-write: name the folder Gemini may edit.');
 
+    const actions = optionalBoolean(args.allow_actions, 'allow_actions') || false;
+    if (actions && !ALLOW_ACTIONS) {
+      throw new Error(
+        'This is turned off for this server. Turn on "Let Gemini use your browser and MCP servers" (GEMINI_BRIDGE_ALLOW_ACTIONS) to use allow_actions.'
+      );
+    }
+    const allTools = actions || (optionalBoolean(args.all_tools, 'all_tools') ?? earlier.allTools ?? (!sessionId && LOAD_ALL_TOOLS));
+    const pictures = resolvePictures(args.images);
+    const schema = optionalSchema(args.output_schema);
+
     const model = optionalString(args.model, 'model', /^[A-Za-z0-9][\w.:/-]*$/);
     const effort = optionalString(args.effort, 'effort', /^(low|medium|high|xhigh|max)$/);
     const list = cwd ? listFiles(cwd, Math.min(MAX_LIST_BYTES, MAX_PROMPT_BYTES - bytes)) : '';
@@ -790,12 +1049,14 @@ const handlers = {
       ...pickModel(model || earlier.model || DEFAULT_MODEL, effort, earlier.effort || DEFAULT_EFFORT),
       sandbox,
       cwd,
+      allTools,
+      actions,
       listHash: crypto.createHash('sha256').update(list).digest('hex'),
     };
 
     // A follow-up has the list already, unless the folder or the files in it changed.
     const known = earlier.cwd === cwd && earlier.listHash === settings.listHash;
-    const job = startRun({ prompt: (known ? '' : list) + args.prompt, sessionId, settings });
+    const job = startRun({ prompt: args.prompt, list: known ? '' : list, sessionId, settings, schema, pictures });
     // Until this call returns nobody holds the job_id, so a cancelled call stops the run.
     ctx.onCancel = () => {
       job.cancelRequested = true;
@@ -831,6 +1092,8 @@ const handlers = {
         `Used when a call names none: model ${DEFAULT_MODEL || readAgySettings().model || 'the Antigravity default'}, ` +
           `effort ${DEFAULT_EFFORT || "the model's own"}.`,
         `File access: ${ALLOW_WRITE ? 'read-only by default; workspace-write can be requested' : 'read-only'}, in the folder a request names and any that your shared Antigravity rules allow.`,
+        `Tools: ${LOAD_ALL_TOOLS ? "Antigravity's full set in every new conversation" : "a small set; a request can ask for Antigravity's full one with all_tools"}.`,
+        `Browser and MCP servers: ${ALLOW_ACTIONS ? 'a request can ask for them with allow_actions' : 'off'}.`,
       ].join('\n'),
     };
   },
@@ -866,7 +1129,7 @@ async function callTool(id, params) {
   let result;
   try {
     const out = await handler(params.arguments || {}, ctx);
-    result = { content: [{ type: 'text', text: out.text }], isError: Boolean(out.isError) };
+    result = { content: [{ type: 'text', text: out.text }, ...(out.pictures || [])], isError: Boolean(out.isError) };
   } catch (err) {
     result = { content: [{ type: 'text', text: `gemini-bridge: ${err.message}` }], isError: true };
   }
