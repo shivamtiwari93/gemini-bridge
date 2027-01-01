@@ -4,7 +4,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { noisePicture, startServer, check, sleep, alive, failed } = require('./driver.js');
+const { noisePicture, startServer: start, check, sleep, alive, failed } = require('./driver.js');
 
 const SERVER = process.argv[2] || path.join(__dirname, '..', 'server', 'index.js');
 const FAKE = path.join(__dirname, 'fake', 'agy');
@@ -52,6 +52,20 @@ async function nextFakePid(previous) {
     await sleep(100);
   }
   return previous;
+}
+
+// A busy machine can need longer than the wait above to start the stand-in. Unless a check is about
+// waiting, it gets the finished answer and not the job_id.
+function startServer(...args) {
+  const server = start(...args);
+  const { call } = server;
+  server.call = async (name, input, meta) => {
+    let r = await call(name, input, meta);
+    const waits = name !== 'gemini' || 'wait_seconds' in input || /sleep:|linger|orphan/.test(input.prompt);
+    for (let i = 0; i < 10 && !waits && jobIdIn(r.text); i += 1) r = await call('gemini_result', { job_id: jobIdIn(r.text) });
+    return r;
+  };
+  return server;
 }
 
 (async () => {
@@ -221,7 +235,8 @@ async function nextFakePid(previous) {
   fs.utimesSync(path.join(gallery, 'yesterday.png'), Date.now() / 1000 - 86400, Date.now() / 1000 - 86400);
   r = await s.call('gemini', { prompt: 'sleep:3' });
   const early = jobIdIn(r.text);
-  r = await s.call('gemini_result', { job_id: early });
+  do r = await s.call('gemini_result', { job_id: early });
+  while (jobIdIn(r.text));
   check('a run that drew nothing has no pictures', !r.isError && r.pictures.length === 0 && !r.text.includes('Created image'), r.text);
   r = await s.call('gemini', { prompt: 'draw' });
   check(
@@ -241,8 +256,6 @@ async function nextFakePid(previous) {
   r = await s.call('gemini', { prompt: 'draw:370' }); // about 410 KB, and sips would make it larger
   check('a picture of medium size comes back', r.pictures.length === 1 && r.text.includes('square-1.png]'), `${r.pictures.length} ${r.text}`);
   r = await s.call('gemini', { prompt: 'draw:1100' }); // about 0.9 MB
-  const large = jobIdIn(r.text);
-  if (large) r = await s.call('gemini_result', { job_id: large });
   check(mac ? 'a large one comes back smaller' : 'without sips, a large one comes back as a path', r.text.includes('square-1.png]') && r.pictures.length === (mac ? 1 : 0) && r.pictures.every((one) => one.mimeType === 'image/jpeg'), `${r.pictures.length} ${r.text}`);
   check('no smaller copy is left behind', copies() === '', copies());
   r = await s.call('gemini', { prompt: 'draw:370x4' });
@@ -365,18 +378,22 @@ async function nextFakePid(previous) {
 
   // 12. The client cancels the call that started a run
   const before = fakePid();
-  const inFlight = s.request('tools/call', { name: 'gemini', arguments: { prompt: 'sleep:60' } });
+  const patient = startServer(SERVER, { ...baseEnv, GEMINI_BRIDGE_MAX_WAIT: '30' }); // no job_id before the cancel, however slow the start
+  await patient.init();
+  const inFlight = patient.request('tools/call', { name: 'gemini', arguments: { prompt: 'sleep:60' } });
   const pid3 = await nextFakePid(before);
   let replied = false;
   inFlight.promise.then(() => (replied = true));
-  s.notify('notifications/cancelled', { requestId: inFlight.id, reason: 'user stopped' });
+  patient.notify('notifications/cancelled', { requestId: inFlight.id, reason: 'user stopped' });
   await sleep(800);
   check('cancelled request gets no reply', !replied);
   check('cancelled request stops agy', pid3 !== before && !alive(pid3));
+  patient.close();
+  await patient.exit;
 
   // 13. The client disconnects with a run in flight
   r = await s.call('gemini', { prompt: 'sleep:60' });
-  const pid4 = fakePid();
+  const pid4 = await nextFakePid(pid3);
   check('run is alive before disconnect', alive(pid4));
   s.close();
   const code = await Promise.race([s.exit, sleep(7000).then(() => 'timeout')]);
