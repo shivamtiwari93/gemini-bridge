@@ -1,0 +1,7 @@
+test/
+.git/
+.gitignore
+.github/
+.claude-plugin/
+CONTRIBUTING.md
+*.mcpb

@@ -1,0 +1,14 @@
+{
+  "name": "gemini-bridge",
+  "description": "Gemini Bridge: ask Google Gemini models from Claude.",
+  "owner": {
+    "name": "shivamtiwari93"
+  },
+  "plugins": [
+    {
+      "name": "gemini-bridge",
+      "source": "./",
+      "description": "Ask Google Gemini models from Claude through the Antigravity CLI installed on this computer."
+    }
+  ]
+}

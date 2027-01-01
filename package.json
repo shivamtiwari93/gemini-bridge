@@ -1,0 +1,15 @@
+{
+  "name": "gemini-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MCP server that lets Claude ask Google Gemini models through the local Antigravity CLI.",
+  "main": "server/index.js",
+  "scripts": {
+    "test": "node test/stub-test.js",
+    "build": "npx -y @anthropic-ai/mcpb@2.1.2 pack . gemini-bridge.mcpb"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}

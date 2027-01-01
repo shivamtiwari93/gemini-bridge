@@ -1,0 +1,38 @@
+name: Release
+
+# Pushing a tag such as v0.2.0 tests the code, builds the desktop bundle and
+# publishes a release with the bundle attached. Nobody builds it by hand.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Check that the tag matches the version
+        run: |
+          version="v$(node -p "require('./package.json').version")"
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match the version in package.json ($version)." >&2
+            exit 1
+          fi
+      - run: npm test
+      - run: npm run build
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" gemini-bridge.mcpb \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "Gemini Bridge ${GITHUB_REF_NAME#v}" \
+            --notes "Install steps are in the [README](https://github.com/$GITHUB_REPOSITORY#install). For the Claude desktop app, download \`gemini-bridge.mcpb\` below and open it." \
+            --generate-notes

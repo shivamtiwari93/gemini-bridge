@@ -1,0 +1,105 @@
+#!/usr/bin/env node
+'use strict';
+// Stand-in for the Antigravity CLI: the flags and stream-json events its documentation
+// describes, driven by the prompt. Words in the prompt choose what happens:
+//   sleep:N  waits N seconds        fail     ends with status ERROR
+//   stopped  asks for a tool nobody can approve: SUCCESS, empty response, denied_actions
+//   denied   meets a deny rule, then answers anyway
+//   signout  is not signed in       linger   never exits after its result
+//   orphan   exits, but leaves a helper holding its output open
+//   partial  a cut-off answer       crash    exits with no result   anything else is echoed
+const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+
+const argv = process.argv.slice(2);
+const has = (flag) => argv.includes(flag);
+const after = (flag) => (has(flag) ? argv[argv.indexOf(flag) + 1] : '');
+
+if (argv[0] === 'models') {
+  if (process.env.FAKE_AGY_SIGNED_OUT) {
+    process.stderr.write('Error: authentication required. Run agy login.\n');
+    process.exit(1);
+  }
+  process.stdout.write('gemini-4-neon-high    Gemini Neon (High)\ngemini-helium-low     Gemini Helium (Low)\n');
+  process.exit(0);
+}
+
+const KNOWN = ['--input-format', '--output-format', '--disable-slash-commands', '--mode', '--settings', '--sandbox', '--model', '--effort', '--conversation', '--agent'];
+const unknown = argv.find((arg) => arg.startsWith('--') && !KNOWN.includes(arg));
+if (unknown || after('--input-format') !== 'stream-json' || after('--output-format') !== 'stream-json') {
+  process.stderr.write(`flags provided but not defined: ${unknown}\n`);
+  process.exit(2);
+}
+
+if (!fs.existsSync(`.agents/agents/${after('--agent')}.md`)) {
+  process.stderr.write(`agent not found: ${after('--agent')}\n`);
+  process.exit(1);
+}
+
+const resumed = after('--conversation');
+const id = resumed || '11111111-2222-3333-4444-555555555555';
+const emit = (event) => process.stdout.write(`${JSON.stringify(event)}\n`);
+const step = (index, fields) => emit({ event: 'step_update', step_update: { conversation_id: id, step_index: index, ...fields } });
+const first = { input_tokens: 10302, output_tokens: 582, thinking_tokens: 551, cache_read_tokens: 8113, total_tokens: 10884 };
+const second = { input_tokens: 278, output_tokens: 4, thinking_tokens: 0, cache_read_tokens: 30214, total_tokens: 282 };
+const cumulative = { input_tokens: 10580, output_tokens: 586, thinking_tokens: 551, cache_read_tokens: 38327, total_tokens: 11166 };
+const result = (fields) =>
+  emit({
+    event: 'result',
+    result: { conversation_id: id, status: 'SUCCESS', response: '', duration_seconds: 1, num_turns: resumed ? 2 : 1, usage: resumed ? cumulative : first, ...fields },
+  });
+
+let input = '';
+process.stdin.on('data', (chunk) => (input += chunk));
+process.stdin.on('end', async () => {
+  const lines = input.trim().split('\n');
+  const message = JSON.parse(lines[0]);
+  const prompt = message.message.content;
+  if (process.env.FAKE_AGY_PIDFILE) fs.writeFileSync(process.env.FAKE_AGY_PIDFILE, String(process.pid));
+
+  if (prompt.includes('signout')) {
+    process.stderr.write('Error: authentication required. Run agy login and retry.\n');
+    process.exit(1);
+  }
+  emit({ event: 'init', conversation_id: id, init: { cwd: process.cwd(), tools: ['read_file', 'search_web'], permission_mode: 'request-review', ...(has('--model') ? { model: after('--model') } : {}) } });
+  step(0, { state: 'DONE', step_type: 'user_input' });
+  if (prompt.includes('crash')) {
+    process.stderr.write('panic: something broke\n');
+    process.exit(4);
+  }
+  if (prompt.includes('fail')) {
+    result({ status: 'ERROR', error: 'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).' });
+    process.exit(1);
+  }
+  if (prompt.includes('orphan')) {
+    spawn('sleep', ['30'], { stdio: 'inherit' });
+    setTimeout(() => process.exit(3), 100);
+    return;
+  }
+  if (prompt.includes('stopped')) {
+    step(1, { state: 'DONE', step_type: 'agent_response', text_delta: 'Let me look at the config first.' });
+    process.stderr.write('jetski: no output produced — a tool required the "read_file" permission that headless mode cannot prompt for\n');
+    if (prompt.includes('/secret')) {
+      step(2, { state: 'ERROR', step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: '/secret' }, error: { type: 'TOOL_ERROR', message: 'user denied permission for read_file(/secret)' } } });
+    }
+    result({ denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }] });
+    process.exit(0);
+  }
+  if (prompt.includes('partial')) {
+    result({ response: 'half an', finished_reason: 'error' });
+    process.exit(3);
+  }
+  if (prompt.includes('denied')) {
+    step(1, { state: 'ERROR', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'ls' }, error: { type: 'TOOL_ERROR', message: 'Permission denied for unsandboxed(ls). Matches user-configured deny rule.' } } });
+  }
+  const sleep = /sleep:(\d+)/.exec(prompt);
+  if (sleep) {
+    step(1, { state: 'ACTIVE', step_type: 'tool', tool_name: 'search_web', tool_info: { name: 'search_web', parameters: {} } });
+    await new Promise((resolve) => setTimeout(resolve, Number(sleep[1]) * 1000));
+  }
+  const text = `echo: ${prompt} | lines: ${lines.length} | cwd: ${process.cwd()} | args: ${JSON.stringify(argv)}`;
+  step(2, { state: 'ACTIVE', step_type: 'agent_response', text_delta: text.slice(0, 10) });
+  step(2, { state: 'DONE', step_type: 'agent_response', text_delta: text.slice(10), usage: resumed ? second : first });
+  result({ response: `${text}\n` });
+  if (prompt.includes('linger')) setInterval(() => {}, 1000);
+});

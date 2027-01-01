@@ -1,0 +1,62 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "gemini-bridge",
+  "displayName": "Gemini Bridge",
+  "version": "0.1.0",
+  "description": "Ask Google Gemini models from Claude through the Antigravity CLI installed on this computer.",
+  "author": {
+    "name": "shivamtiwari93",
+    "url": "https://github.com/shivamtiwari93"
+  },
+  "license": "MIT",
+  "keywords": [
+    "gemini",
+    "antigravity",
+    "mcp",
+    "second-opinion"
+  ],
+  "mcpServers": {
+    "gemini": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/server/index.js"
+      ],
+      "env": {
+        "AGY_BIN": "${user_config.agy_path}",
+        "GEMINI_BRIDGE_MODEL": "${user_config.default_model}",
+        "GEMINI_BRIDGE_EFFORT": "${user_config.default_effort}",
+        "GEMINI_BRIDGE_ALLOW_WRITE": "${user_config.allow_write}"
+      }
+    }
+  },
+  "userConfig": {
+    "agy_path": {
+      "type": "string",
+      "title": "Antigravity CLI path",
+      "description": "Full path to the agy command, for example /Users/you/.local/bin/agy. Leave empty to find it automatically.",
+      "required": false,
+      "default": ""
+    },
+    "default_model": {
+      "type": "string",
+      "title": "Default model",
+      "description": "Model to use when a request names none, for example gemini-4-neon. Leave empty to use the one chosen in Antigravity.",
+      "required": false,
+      "default": ""
+    },
+    "default_effort": {
+      "type": "string",
+      "title": "Default reasoning effort",
+      "description": "Effort to use when a request names none: low, medium, high, xhigh or max. Leave empty to use the model's own default.",
+      "required": false,
+      "default": ""
+    },
+    "allow_write": {
+      "type": "boolean",
+      "title": "Allow Gemini to edit files",
+      "description": "Off: Gemini can read files in the folder a request names, but not change them. On: a request may let Gemini edit files in that folder and run sandboxed commands.",
+      "required": false,
+      "default": false
+    }
+  }
+}
