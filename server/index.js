@@ -49,6 +49,7 @@ const KEEP_FINISHED_MS = 60 * 60 * 1000;
 // at around 150 KB, ordinary text at around 190 KB.
 const MAX_PROMPT_BYTES = 150000;
 const MAX_LISTED_FILES = 400;
+const MAX_LIST_BYTES = 30000;
 
 // ── Settings (environment variables; the desktop extension fills them in) ────
 
@@ -183,6 +184,8 @@ function readAgySettings() {
   }
 }
 
+const isUnder = (inner, outer) => !/^\.\.(\/|$)/.test(path.relative(outer, inner));
+
 // agy lets every run read the system temp folder. A rule against it would also shut out a cwd
 // inside it or around it, because "deny" beats "allow".
 function closedTempFolders(cwd) {
@@ -193,8 +196,7 @@ function closedTempFolders(cwd) {
       return '';
     }
   };
-  const under = (a, b) => !path.relative(b, a).startsWith('..');
-  const inside = (dir) => cwd && (under(cwd, dir) || under(dir, cwd));
+  const inside = (dir) => cwd && (isUnder(cwd, dir) || isUnder(dir, cwd));
   return [...new Set([real(os.tmpdir()), real('/tmp')])].filter((dir) => dir && !inside(dir));
 }
 
@@ -230,7 +232,7 @@ function runSettings({ sandbox, cwd }, scratch) {
 }
 
 // The model is told its limits, because it cannot see them and a refusal can end its turn.
-function preamble({ sandbox, cwd }, listed) {
+function preamble({ sandbox, cwd }) {
   const can =
     sandbox === 'workspace-write'
       ? `You can read and edit files under ${cwd}, run commands in a sandbox without network access, and search the web.`
@@ -239,34 +241,56 @@ function preamble({ sandbox, cwd }, listed) {
         : 'You can search the web. You have no files to read, and you cannot edit files or run commands.';
   return (
     `[Nobody is here to approve actions. ${can}${cwd ? ' Use full paths.' : ''} ` +
-    `Anything else is refused and can end your turn, so answer with what you have.]\n\n${cwd && !listed ? listFiles(cwd) : ''}`
+    'Anything else is refused and can end your turn, so answer with what you have.]\n\n'
   );
 }
 
 // agy has no tool that lists a folder, and a read-only run may not use the shell for it.
 // The files nearest the top come first, in case there are too many.
 const SKIPPED_FOLDERS = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__', 'dist', 'build', 'target', '.next', '.cache']);
-function listFiles(root) {
+function listFiles(root, maxBytes) {
   const files = [];
+  const skipped = new Set();
   const queue = [''];
-  let visited = 0;
-  while (queue.length && files.length <= MAX_LISTED_FILES && visited < 2000) {
+  let bytes = 0;
+  let partial = false;
+  for (let visited = 0; queue.length && files.length < MAX_LISTED_FILES && visited < 2000; visited += 1) {
     const dir = queue.shift();
-    visited += 1;
     let entries = [];
     try {
       entries = fs.readdirSync(path.join(root, dir), { withFileTypes: true });
-    } catch {}
+    } catch (err) {
+      if (!dir) throw new Error(`Cannot list the files in ${root}: ${err.message}`);
+      partial = true;
+    }
     for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      const file = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (!SKIPPED_FOLDERS.has(entry.name)) queue.push(path.join(dir, entry.name));
-      } else if (entry.name !== '.DS_Store') {
-        files.push(path.join(dir, entry.name));
+        if (SKIPPED_FOLDERS.has(entry.name)) skipped.add(entry.name);
+        else queue.push(file);
+      } else if (entry.name !== '.DS_Store' && (entry.isFile() || linksToFileInside(root, file))) {
+        const size = Buffer.byteLength(file) + 1;
+        // A line break in a name could pass for the end of this list.
+        if (files.length === MAX_LISTED_FILES || bytes + size > maxBytes || /[\p{Cc}\u2028\u2029]/u.test(file)) partial = true;
+        else {
+          files.push(file);
+          bytes += size;
+        }
       }
     }
   }
-  const more = files.length > MAX_LISTED_FILES || queue.length;
-  return `[Files in that folder${more ? ', not all of them' : ''}:\n${files.slice(0, MAX_LISTED_FILES).join('\n') || '(none)'}]\n\n`;
+  const heading = `Files in that folder${partial || queue.length ? ', not all of them' : ''}${skipped.size ? `, without folders named ${[...skipped].join(', ')}` : ''}`;
+  return `[${heading}:\n${files.join('\n') || (partial ? '(none shown)' : '(none)')}]\n\n`;
+}
+
+// agy looks at where a link leads, and refuses a file outside the folder.
+function linksToFileInside(root, file) {
+  try {
+    const real = fs.realpathSync.native(path.join(root, file));
+    return isUnder(real, root) && fs.statSync(real).isFile();
+  } catch {
+    return false;
+  }
 }
 
 // A slug can carry its effort, as in gemini-4-neon-high. An effort the caller names wins over it.
@@ -345,7 +369,14 @@ function onAgyEvent(job, event) {
   job.lastEventAt = Date.now();
   if (event.event === 'init') {
     rememberSession(job, event.conversation_id);
-    if (event.init && event.init.model) job.modelLabel = event.init.model;
+    const { model, agent } = event.init || {};
+    if (model) job.modelLabel = model;
+    // agy keeps a conversation on the agent it began with, and without write access that one has no tool to edit.
+    if (agent && agent !== AGENT && job.settings.sandbox === 'workspace-write') {
+      addError(job, 'This conversation was started without write access and cannot get it later. Start a new one, without session_id.');
+      finish(job, 'failed');
+      kill(job);
+    }
   } else if (event.event === 'step_update' && event.step_update) {
     const step = event.step_update;
     if (step.usage) job.stepUsage.set(step.step_index, step.usage);
@@ -400,7 +431,7 @@ function settle(job) {
   finish(job, 'failed');
 }
 
-function startRun({ prompt, sessionId, settings, listed }) {
+function startRun({ prompt, sessionId, settings }) {
   const bin = findAgy();
   const scratch = scratchFolder();
   const { model, effort, effortLabel, sandbox } = settings;
@@ -447,7 +478,7 @@ function startRun({ prompt, sessionId, settings, listed }) {
 
   // One message and the end of input: agy answers it, then exits.
   child.stdin.on('error', () => {});
-  child.stdin.end(`${JSON.stringify({ event: 'user', message: { content: preamble(settings, listed) + prompt } })}\n`);
+  child.stdin.end(`${JSON.stringify({ event: 'user', message: { content: preamble(settings) + prompt } })}\n`);
 
   onLines(child.stdout, (line) => {
     try {
@@ -754,14 +785,17 @@ const handlers = {
 
     const model = optionalString(args.model, 'model', /^[A-Za-z0-9][\w.:/-]*$/);
     const effort = optionalString(args.effort, 'effort', /^(low|medium|high|xhigh|max)$/);
+    const list = cwd ? listFiles(cwd, Math.min(MAX_LIST_BYTES, MAX_PROMPT_BYTES - bytes)) : '';
     const settings = {
       ...pickModel(model || earlier.model || DEFAULT_MODEL, effort, earlier.effort || DEFAULT_EFFORT),
       sandbox,
       cwd,
+      listHash: crypto.createHash('sha256').update(list).digest('hex'),
     };
 
-    // A follow-up in the same folder already has the list of its files.
-    const job = startRun({ prompt: args.prompt, sessionId, settings, listed: earlier.cwd === cwd });
+    // A follow-up has the list already, unless the folder or the files in it changed.
+    const known = earlier.cwd === cwd && earlier.listHash === settings.listHash;
+    const job = startRun({ prompt: (known ? '' : list) + args.prompt, sessionId, settings });
     // Until this call returns nobody holds the job_id, so a cancelled call stops the run.
     ctx.onCancel = () => {
       job.cancelRequested = true;

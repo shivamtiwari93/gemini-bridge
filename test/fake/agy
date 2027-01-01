@@ -7,6 +7,7 @@
 //   denied   meets a deny rule, then answers anyway
 //   signout  is not signed in       linger   never exits after its result
 //   orphan   exits, but leaves a helper holding its output open
+//   (a conversation whose id starts with "readonly" stays on the agent without write access)
 //   partial  a cut-off answer       crash    exits with no result   anything else is echoed
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
@@ -61,7 +62,7 @@ process.stdin.on('end', async () => {
     process.stderr.write('Error: authentication required. Run agy login and retry.\n');
     process.exit(1);
   }
-  emit({ event: 'init', conversation_id: id, init: { cwd: process.cwd(), tools: ['read_file', 'search_web'], permission_mode: 'request-review', ...(has('--model') ? { model: after('--model') } : {}) } });
+  emit({ event: 'init', conversation_id: id, init: { cwd: process.cwd(), tools: ['read_file', 'search_web'], permission_mode: 'request-review', agent: resumed.startsWith('readonly') ? 'gemini-bridge' : after('--agent'), ...(has('--model') ? { model: after('--model') } : {}) } });
   step(0, { state: 'DONE', step_type: 'user_input' });
   if (prompt.includes('crash')) {
     process.stderr.write('panic: something broke\n');

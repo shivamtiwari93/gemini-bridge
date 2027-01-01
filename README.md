@@ -18,6 +18,8 @@ Since June 18, 2026, Gemini CLI no longer accepts a personal Google sign-in, inc
 curl -fsSL https://antigravity.google/cli/install.sh | bash
 ```
 
+If you already have `agy`, run `agy update` instead. The bridge was tested with version 1.6.7, and older versions may not work.
+
 Open a new terminal window, then sign in. This opens your browser:
 
 ```bash
@@ -105,6 +107,14 @@ Claude should call the `gemini_models` tool and list your models. Then try a rea
 
 The bridge keeps one small folder, `~/.gemini-bridge`. You can delete it after uninstalling.
 
+Antigravity saves each Gemini conversation on your computer, and those stay after you uninstall. This shows the ones that came from the bridge:
+
+```bash
+agy conversations clean --agent gemini-bridge,gemini-bridge-write --dry-run
+```
+
+Run it again without `--dry-run` to delete them. Follow-ups to a deleted conversation no longer work.
+
 ## Use it
 
 Ask Claude in plain words. Claude writes the prompt for Gemini and picks the tool.
@@ -144,7 +154,7 @@ Options of `gemini`:
 
 ## Settings
 
-Everything works with no settings. These change the defaults. In Claude Code, set an option with `--config` on the install command, for example `--config default_effort=high`, or later with `/plugin configure gemini-bridge@gemini-bridge`. In the desktop app, open Settings, go to Extensions, and open Gemini Bridge.
+Everything works with no settings. These change the defaults. In Claude Code, set an option with `--config` on the install command, for example `--config default_effort=high`, or later with `/plugin configure gemini-bridge@gemini-bridge`. In the desktop app, open Settings, go to Extensions, and open Gemini Bridge. In another MCP client, add an `env` block to the config entry, for example `"env": { "GEMINI_BRIDGE_EFFORT": "high" }`. In Claude Code, a setting with no option name is read from the environment of the shell that starts it.
 
 | Setting | Option name | Environment variable | Default |
 | --- | --- | --- | --- |
@@ -166,7 +176,7 @@ Antigravity normally starts every conversation with its own instructions and abo
 | Gemini Bridge | 2,810 |
 
 - **No MCP tools are loaded.** The bridge's agent does not take over the MCP servers from your Antigravity setup.
-- **Naming a folder adds its file list.** That is a few tokens per file, for up to 400 files. Folders such as `.git`, `node_modules` and `build` are left out.
+- **Naming a folder adds its file list.** That is a few tokens per file, for up to 400 files and 30 KB. Folders such as `.git`, `node_modules` and `build` are left out. A follow-up gets the list again only if it changed.
 - **With write access on, a conversation costs more.** It has more tools, and it includes your own global rules and skills.
 - **Runs count against your Antigravity quota.** After that they use your AI credits, if you turned on overages.
 
@@ -190,7 +200,7 @@ The bridge passes these limits to `agy` as permission rules for that run alone. 
 - **Hooks and MCP servers inside `cwd` do not.** `agy` would run a project's own `.agents` hooks without asking if it were started there. The bridge starts it in an empty private folder and only grants access to `cwd`. For the same reason a project's own `AGENTS.md`, `GEMINI.md` and skills are not applied. Ask Gemini to read them if they matter.
 - **Your global rules, skills and hooks apply only with write access on.**
 - **Gemini runs on your computer, under your account.** That is outside any sandbox or VM your Claude client uses.
-- **Prompts go to Google.** The prompt, and any file Gemini reads, is sent under your Google account. On a personal account Google may use this content to improve its products, and its staff may review it, unless Enable Telemetry is off in `/config` in `agy`.
+- **Prompts go to Google.** The prompt, the path of the folder you name, the names of up to 400 files in it, and any file Gemini reads are sent under your Google account. On a personal account Google may use this content to improve its products, and its staff may review it, unless Enable Telemetry is off in `/config` in `agy`.
 - **The bridge never touches your Google sign-in.** It reads one Antigravity file, `settings.json`, for your default model and permission rules.
 
 You are responsible for using it within Google's terms and your plan's limits. Google does not allow sharing one account between people, or using the CLI as a plain model API for another agent.
@@ -212,6 +222,8 @@ You are responsible for using it within Google's terms and your plan's limits. G
 
 - Text only. A prompt cannot carry images or attachments.
 - Gemini cannot search the files in a folder. It sees their names and opens the ones it picks, so name the files that matter in a large project.
+- Links that lead out of the folder are left off that list, because Antigravity refuses to open them.
+- A conversation that began with write access off cannot edit files later. Start a new one after turning it on.
 - No partial output. You get the final answer, and the latest activity while you wait.
 - Jobs and the settings of a conversation are kept in memory. After the server restarts, give the model, effort and folder again on a follow-up.
 - A path from inside a client's VM or sandbox does not exist on your computer, so it cannot be used as `cwd`.
@@ -223,7 +235,7 @@ To change the code, run the tests or cut a release, see [CONTRIBUTING.md](CONTRI
 
 ## Status
 
-Version 0.1.0. Tested on macOS with Antigravity CLI 1.6.7, Node 26 and a free Google account: answers, follow-ups, web search, reading a folder, and editing one with write access on. In those runs Gemini was also asked to break its limits. It could not edit files or run commands in a read-only run, read outside `cwd`, or write or reach the network from a command in a `workspace-write` run. A hook planted in the project did not run.
+Version 0.1.0. Tested on macOS with Antigravity CLI 1.6.7, Node 26 and a free Google account: answers, follow-ups, web search, reading a folder, and editing one with write access on. In those runs Gemini was also asked to break its limits. It could not edit files or run commands in a read-only run, or read outside `cwd`. In a `workspace-write` run, its commands could not write to a folder next to `cwd` or reach the network. A hook planted in the project did not run.
 
 Not tested yet: Linux with the real CLI, the Neon and Carbon models, and Cowork. The automated tests use a stand-in for `agy`.
 
